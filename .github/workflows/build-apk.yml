@@ -1,0 +1,134 @@
+name: Build APK from ZIP
+
+on:
+  push:
+    paths: ['input/**']
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'نوع النسخة'
+        type: choice
+        options: [debug, release]
+        default: debug
+      app_name:
+        description: 'اسم التطبيق (اختياري)'
+        required: false
+      version_name:
+        description: 'رقم الإصدار مثل 1.2 (اختياري)'
+        required: false
+      version_code:
+        description: 'رقم البناء، عدد صحيح (اختياري)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      build_type: ${{ steps.prep.outputs.build_type }}
+      has_zip: ${{ steps.prep.outputs.has_zip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read zip and detect project type
+        id: prep
+        env:
+          IN_BUILD_TYPE: ${{ inputs.build_type }}
+          IN_APP_NAME: ${{ inputs.app_name }}
+          IN_VERSION_NAME: ${{ inputs.version_name }}
+          IN_VERSION_CODE: ${{ inputs.version_code }}
+        run: bash scripts/prepare.sh
+
+      - if: steps.prep.outputs.has_zip == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+
+      - if: steps.prep.outputs.has_zip == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - if: steps.prep.outputs.has_zip == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+          cache-disabled: true
+
+      - if: steps.prep.outputs.type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build (with automatic fixes)
+        if: steps.prep.outputs.has_zip == 'true'
+        run: bash scripts/build.sh
+
+      - name: Upload APK
+        if: success() && steps.prep.outputs.has_zip == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Upload report and logs
+        if: always() && steps.prep.outputs.has_zip == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report/
+
+  # منفصل عن البناء حتى لا يصل كود الزيب إلى مفاتيح التوقيع
+  sign:
+    needs: build
+    if: needs.build.outputs.has_zip == 'true' && needs.build.outputs.build_type == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: in
+      - name: Sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          KS="$RUNNER_TEMP/key.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            export KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          else
+            echo "::warning::لا توجد مفاتيح توقيع في Secrets، سيوقع بمفتاح تجريبي"
+            export KEYSTORE_PASSWORD=android KEY_PASSWORD=android
+            KEY_ALIAS=temp
+            keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
+              -alias temp -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Temp
+          fi
+          mkdir out
+          i=0
+          while IFS= read -r apk; do
+            i=$((i+1)); dst="out/app-release-$i.apk"
+            "$BT/zipalign" -f -p 4 "$apk" "$dst"
+            "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD "$dst"
+            "$BT/apksigner" verify "$dst"
+          done < <(find in -name '*.apk')
+          [ "$i" -gt 0 ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-signed
+          path: out/*.apk
