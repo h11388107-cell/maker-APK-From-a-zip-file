@@ -29,6 +29,7 @@ for n in $(seq 1 15); do
     fi
     echo "❌ انتهى البناء دون ملف APK. قد يكون المشروع مكتبة وليس تطبيقا." >> "$R"; finish 1
   fi
+  echo "::warning title=المحاولة $n::$(tail -n 25 "$log" | sed "s/%/%25/g" | awk '{printf "%s%%0A", $0}')"
   fix=$(bash "$HERE/fix.sh" "$log")
   if [ -z "$fix" ]; then
     { echo "❌ توقف بعد المحاولة $n: لا يوجد حل آخر أجربه."; echo; echo "آخر الخطأ:"; echo '```'
